@@ -271,7 +271,13 @@ export async function startNewChat(input: {
       ? { repositories: draft.repositories }
       : {}),
     createdAt: new Date().toISOString(),
-  });
+  }).catch((error: unknown) => ({
+    failure: error instanceof Error ? error.message : String(error),
+  }));
+  if ("failure" in outcome) {
+    chips.restore();
+    return outcome;
+  }
   armLiveActivityForLocalWork({
     environmentId,
     threadTitle: title,

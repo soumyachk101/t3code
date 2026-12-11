@@ -201,7 +201,7 @@ export function withLaunchingThreads(
   return listed;
 }
 
-let writes: Promise<void> = Promise.resolve();
+let writes: Promise<unknown> = Promise.resolve();
 
 /** A chat's thread key; passing the chat itself would key by its project. */
 const chatThreadKey = (chat: Pick<QueuedNewChat, "environmentId" | "threadId">) =>
@@ -213,23 +213,26 @@ function publishOutbox(chats: ReadonlyArray<QueuedNewChat>) {
   appAtomRegistry.set(threadOutboxAtom, chats);
 }
 
-function setOutbox(chats: ReadonlyArray<QueuedNewChat>): Promise<void> {
-  publishOutbox(chats);
-  writes = writes
-    .catch(() => undefined)
-    .then(() => t3Platform().writeCacheFile(OUTBOX_FILE, encodeFile({ chats })));
-  return writes;
+function serializeOutboxWrite<T>(write: () => Promise<T>): Promise<T> {
+  const result = writes.catch(() => undefined).then(write);
+  writes = result;
+  return result;
 }
 
 const readOutbox = () => appAtomRegistry.get(threadOutboxAtom);
+const writeOutbox = (chats: ReadonlyArray<QueuedNewChat>) =>
+  t3Platform().writeCacheFile(OUTBOX_FILE, encodeFile({ chats }));
 
 function replaceChat(messageId: MessageId, change: (chat: QueuedNewChat) => QueuedNewChat | null) {
-  const chats = readOutbox().flatMap((chat) => {
-    if (chat.messageId !== messageId) return [chat];
-    const next = change(chat);
-    return next === null ? [] : [next];
+  return serializeOutboxWrite(async () => {
+    const chats = readOutbox().flatMap((chat) => {
+      if (chat.messageId !== messageId) return [chat];
+      const next = change(chat);
+      return next === null ? [] : [next];
+    });
+    publishOutbox(chats);
+    await writeOutbox(chats);
   });
-  return setOutbox(chats);
 }
 
 const attempts = new Map<MessageId, number>();
@@ -493,9 +496,14 @@ export function startThreadOutbox(): Promise<void> {
  */
 export async function enqueueNewChat(chat: QueuedNewChat): Promise<{ readonly queued: boolean }> {
   await startThreadOutbox();
-  const queued = !readEnvironmentReady(chat.environmentId);
-  await setOutbox([...readOutbox(), chat]);
-  return { queued };
+  return serializeOutboxWrite(async () => {
+    const chats = [...readOutbox(), chat];
+    // Publishing may start delivery synchronously. A failed write must never make this chat visible.
+    await writeOutbox(chats);
+    const queued = !readEnvironmentReady(chat.environmentId);
+    publishOutbox(chats);
+    return { queued };
+  });
 }
 
 /** Sends a refused chat again. */
